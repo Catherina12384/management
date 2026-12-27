@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Check invoice</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f4;--sheet:#fff;--ink:#17222e;--line:#c5ced8;--go:#0b6e4f;--bad:#a8321a}
+@media(prefers-color-scheme:dark){:root{--bg:#141a21;--sheet:#1d2530;--ink:#e6ebf0;--line:#3a4757;--go:#48c39a;--bad:#ff8a70}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{display:grid;grid-template-columns:1fr 1fr;height:100vh}
+section{overflow:auto;padding:16px}
+#form{background:var(--sheet)}
+#photo img{width:100%;cursor:zoom-in}#photo img.zoom{width:220%;cursor:zoom-out}
+#photo iframe{width:100%;height:calc(100vh - 32px);border:0}
+input,select,button{font:inherit;color:inherit;background:var(--sheet);border:1px solid var(--line);border-radius:3px;padding:6px}
+#head,.item{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.item{border-top:2px solid var(--ink);padding-top:8px}
+.item .wide{grid-column:1/-1}
+label{display:grid;gap:2px;font-size:13px}
+#issues{color:var(--bad)}#status{font-weight:600}
+#approve{background:var(--go);border-color:var(--go);color:var(--sheet);padding:10px 18px}
+button:disabled{opacity:.5}
+@media(max-width:800px){main{display:block;height:auto}#photo{max-height:55vh}}
+</style>
+<main>
+  <section id="photo"><p>Choose a photo or PDF to start.</p></section>
+  <section id="form">
+    <input type="file" id="file" accept="image/jpeg,image/png,application/pdf">
+    <p id="status" role="status"></p>
+    <div id="editor" hidden>
+      <div id="head"></div>
+      <div id="items"></div>
+      <button id="add">Add item</button>
+      <ul id="issues"></ul>
+      <label id="overrideRow" hidden><span><input type="checkbox" id="override"> I checked these against the photo. Save anyway.</span></label>
+      <p><button id="approve">Approve and save</button></p>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const HEAD = [['supplierName','Supplier'],['supplierGstin','Supplier GSTIN'],['invoiceNumber','Invoice number'],
+  ['invoiceDate','Date','date'],['buyerGstin','Buyer GSTIN'],['documentType','Document',['TAX_INVOICE','DELIVERY_NOTE']],
+  ['freight','Freight before GST','number'],['taxableTotal','Taxable value, total','number'],['taxTotal','Total tax amount','number'],['cgst','CGST','number'],['sgst','SGST','number'],['igst','IGST','number'],
+  ['roundOff','Round off','number'],['grandTotal','Grand total','number']];
+const CATEGORIES = ['Laptops','Desktops and Monitors','Laptop Spares','Computer Components','Peripherals',
+  'Printers and Consumables','Networking','CCTV and Security','Power','Software','Accessories and Cables','Other'];
+const ITEM = [['name','Item'],['category','Category',CATEGORIES],['hsn','HSN'],['quantity','Quantity','number'],
+  ['rateWithTax','Rate with tax, per unit','number'],['rateWithoutTax','Rate without tax, per unit','number'],
+  ['discountPercent','Discount %','number'],
+  ['amount','Amount','number'],['gstRate','GST %','number'],['taxableValue','Taxable value','number'],
+  ['cgst','CGST','number'],['sgst','SGST','number'],['igst','IGST','number'],['taxAmount','Tax amount','number']];
+let invoice, file, url;
+
+function field(parent, obj, [key, text, type]) {
+  const label = document.createElement('label');
+  const input = document.createElement(Array.isArray(type) ? 'select' : 'input');
+  if (Array.isArray(type)) type.forEach(o => input.add(new Option(o, o)));
+  else { input.type = type || 'text'; if (type === 'number') input.step = 'any'; }
+  input.value = obj[key] ?? '';
+  input.oninput = () => {
+    const v = input.value.trim();
+    obj[key] = v === '' ? null : type === 'number' ? Number(v) : v;
+    if (key === 'rateWithoutTax' || key === 'gstRate') obj.rateWithTax = null;
+    $('override').checked = false;
+  };
+  if (key === 'name') label.className = 'wide';
+  label.append(text, input);
+  parent.append(label);
+}
+
+function render(result) {
+  invoice = result.invoice;
+  $('head').replaceChildren();
+  HEAD.forEach(f => field($('head'), invoice, f));
+  $('items').replaceChildren();
+  invoice.items.forEach((item, n) => {
+    const box = document.createElement('div');
+    box.className = 'item';
+    ITEM.forEach(f => field(box, item, f));
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove item';
+    remove.onclick = () => { invoice.items.splice(n, 1); render({ ...result, invoice }); };
+    box.append(remove);
+    $('items').append(box);
+  });
+  showIssues(result.issues);
+  $('editor').hidden = false;
+}
+
+function showIssues(issues) {
+  $('issues').replaceChildren(...issues.map(text => Object.assign(document.createElement('li'), { textContent: text })));
+  $('overrideRow').hidden = !issues.length;
+}
+
+async function call(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail || body.message || ({ 409: 'This invoice is already approved.',
+    400: 'Check the file, supplier GSTIN and invoice number.' })[response.status] || `Request failed (${response.status}).`);
+  return body;
+}
+
+$('file').onchange = async () => {
+  file = $('file').files[0];
+  if (!file) return;
+  URL.revokeObjectURL(url);
+  url = URL.createObjectURL(file);
+  const view = document.createElement(file.type === 'application/pdf' ? 'iframe' : 'img');
+  view.src = url; view.title = view.alt = 'Uploaded invoice';
+  view.onclick = () => view.classList.toggle('zoom');
+  $('photo').replaceChildren(view);
+  $('editor').hidden = true;
+  $('override').checked = false;
+  $('file').disabled = true;
+  $('status').textContent = 'Reading the invoice…';
+  const data = new FormData();
+  data.append('file', file);
+  try {
+    render(await call('/api/invoices/extract', { method: 'POST', body: data }));
+    $('status').textContent = 'Compare every value with the photo.';
+  } catch (e) { $('status').textContent = e.message; }
+  $('file').disabled = false;
+};
+
+$('add').onclick = () => {
+  invoice.items.push({ name: '', category: 'Other' });
+  render({ invoice, issues: [] });
+};
+
+$('approve').onclick = async () => {
+  $('approve').disabled = true;
+  try {
+    const result = await call('/api/invoices/check', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(invoice) });
+    render(result);
+    if (result.needsReview && !$('override').checked) {
+      $('status').textContent = 'Fix the problems listed below, or tick the box to save anyway.';
+    } else {
+      const data = new FormData();
+      data.append('file', file);
+      data.append('data', JSON.stringify(result.invoice));
+      data.append('override', $('override').checked);
+      await call('/api/invoices/approve', { method: 'POST', headers: { 'X-Review': '1' }, body: data });
+      $('editor').hidden = true;
+      $('status').textContent = 'Approved and saved.';
+      $('file').value = '';
+    }
+  } catch (e) { $('status').textContent = e.message; }
+  $('approve').disabled = false;
+};
+</script>
